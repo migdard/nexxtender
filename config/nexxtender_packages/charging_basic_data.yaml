@@ -31,7 +31,30 @@ globals:
     type: bool
     restore_value: no
     initial_value: "false"
+  # Time of the last change of the raw energy: the bound uses the time since then, so it
+  # holds whether the charger refreshes its energy on every frame or less often
   - id: g_${charging_basic_id_prefix}_energy_ref_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: g_${charging_basic_id_prefix}_energy_frame_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  # Frame cadence over the last minute (Energy Cadence)
+  - id: g_${charging_basic_id_prefix}_cadence_frames
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: g_${charging_basic_id_prefix}_cadence_max_gap
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: g_${charging_basic_id_prefix}_cadence_changes
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: g_${charging_basic_id_prefix}_cadence_max_step
     type: uint32_t
     restore_value: no
     initial_value: "0"
@@ -364,6 +387,23 @@ text_sensor:
     icon: mdi:bug-outline
     entity_category: diagnostic
     update_interval: never
+  # Frames received during the last minute: count, longest gap, energy changes, largest increment
+  - platform: template
+    name: "${prefix_text_sensor}Energy Cadence"
+    id: ${charging_basic_id_prefix}_energy_cadence
+    icon: mdi:metronome
+    entity_category: diagnostic
+    update_interval: ${charging_basic_update_interval}
+    lambda: |-
+      char text[96];
+      snprintf(text, sizeof(text), "frames=%lu max_gap=%lums changes=%lu max_step=%luWh",
+               (unsigned long) id(g_${charging_basic_id_prefix}_cadence_frames), (unsigned long) id(g_${charging_basic_id_prefix}_cadence_max_gap),
+               (unsigned long) id(g_${charging_basic_id_prefix}_cadence_changes), (unsigned long) id(g_${charging_basic_id_prefix}_cadence_max_step));
+      id(g_${charging_basic_id_prefix}_cadence_frames) = 0;
+      id(g_${charging_basic_id_prefix}_cadence_max_gap) = 0;
+      id(g_${charging_basic_id_prefix}_cadence_changes) = 0;
+      id(g_${charging_basic_id_prefix}_cadence_max_step) = 0;
+      return std::string(text);
   - platform: ble_client
     id: ${device_name}_charging_basic_data
     internal: true
@@ -446,9 +486,10 @@ text_sensor:
           value = getInt(x, 8);
           id(g_${charging_basic_id_prefix}_energy) = value;
 
-          // Energy Total: add the increment since the previous frame when it is plausible.
-          // A drop (new session) or an implausible jump (the charger sometimes reports its
-          // lifetime counter in this field) adds nothing: the frame only becomes the new reference.
+          // Energy Total: add the increment since the previous frame when it is plausible for
+          // the time elapsed since the energy last changed. A drop (new session) or an implausible
+          // jump (the charger sometimes reports its lifetime counter in this field) adds nothing:
+          // the frame only becomes the new reference.
           if (x.size() >= 12) {
             static int last_discriminator = -1;
             static int last_status = -1;
@@ -458,6 +499,7 @@ text_sensor:
             const uint32_t energy_wh = getInt(x, 8);
             const uint32_t ref_wh = id(g_${charging_basic_id_prefix}_energy_ref);
             const uint32_t elapsed_ms = now - id(g_${charging_basic_id_prefix}_energy_ref_ms);
+            const uint32_t gap_ms = now - id(g_${charging_basic_id_prefix}_energy_frame_ms);
             const char *event = nullptr;
 
             if (!id(g_${charging_basic_id_prefix}_energy_ref_valid)) {
@@ -486,16 +528,31 @@ text_sensor:
               event = "trace";
             }
             if (event != nullptr) {
-              char text[200];
-              snprintf(text, sizeof(text), "%s ref=%lu energy=%lu dt=%lums disc=%d status=0x%02X total=%lu frame=%s",
+              char text[250];
+              snprintf(text, sizeof(text), "%s ref=%lu energy=%lu dt=%lums gap=%lums disc=%d status=0x%02X total=%lu frame=%s",
                        event, (unsigned long) ref_wh, (unsigned long) energy_wh, (unsigned long) elapsed_ms,
-                       discriminator, status, (unsigned long) id(g_${charging_basic_id_prefix}_energy_total),
+                       (unsigned long) gap_ms, discriminator, status, (unsigned long) id(g_${charging_basic_id_prefix}_energy_total),
                        format_hex_pretty((const uint8_t *) x.data(), x.size()).c_str());
               ESP_LOGI("energy_total", "%s", text);
               id(${charging_basic_id_prefix}_energy_diagnostic).publish_state(text);
             }
-            id(g_${charging_basic_id_prefix}_energy_ref) = energy_wh;
-            id(g_${charging_basic_id_prefix}_energy_ref_ms) = now;
+            if (id(g_${charging_basic_id_prefix}_energy_ref_valid)) {
+              id(g_${charging_basic_id_prefix}_cadence_frames)++;
+              if (gap_ms > id(g_${charging_basic_id_prefix}_cadence_max_gap)) {
+                id(g_${charging_basic_id_prefix}_cadence_max_gap) = gap_ms;
+              }
+              if (energy_wh != ref_wh) {
+                id(g_${charging_basic_id_prefix}_cadence_changes)++;
+              }
+              if (energy_wh > ref_wh && energy_wh - ref_wh > id(g_${charging_basic_id_prefix}_cadence_max_step)) {
+                id(g_${charging_basic_id_prefix}_cadence_max_step) = energy_wh - ref_wh;
+              }
+            }
+            if (!id(g_${charging_basic_id_prefix}_energy_ref_valid) || energy_wh != ref_wh) {
+              id(g_${charging_basic_id_prefix}_energy_ref) = energy_wh;
+              id(g_${charging_basic_id_prefix}_energy_ref_ms) = now;
+            }
+            id(g_${charging_basic_id_prefix}_energy_frame_ms) = now;
             id(g_${charging_basic_id_prefix}_energy_ref_valid) = true;
             last_discriminator = discriminator;
             last_status = status;
