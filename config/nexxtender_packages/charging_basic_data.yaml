@@ -22,11 +22,13 @@ globals:
     type: uint32_t
     restore_value: yes
     initial_value: "0"
-  # Raw energy of the previous frame, the reference for the next increment
+  # Raw energy of the previous frame, the reference for the next increment. Kept across
+  # reboots so that the energy charged while the ESP was down is counted on the first frame.
+  # 4294967295 means that no reference was ever stored.
   - id: g_${charging_basic_id_prefix}_energy_ref
     type: uint32_t
-    restore_value: no
-    initial_value: "0"
+    restore_value: yes
+    initial_value: "4294967295"
   - id: g_${charging_basic_id_prefix}_energy_ref_valid
     type: bool
     restore_value: no
@@ -139,6 +141,11 @@ sensor:
       - lambda: return x / 1000;
     update_interval: ${charging_basic_update_interval}
     lambda: |-
+      // Nothing to publish before the first frame after a boot: a 0 followed by the real
+      // session value would be counted twice by a total_increasing statistic.
+      if (!id(g_${charging_basic_id_prefix}_energy_ref_valid)) {
+        return {};
+      }
       return id(g_${charging_basic_id_prefix}_energy);
   # Monotonic counter for the Home Assistant Energy dashboard: the sum of the plausible
   # increments of the session energy, whatever base the charger reports it on.
@@ -503,7 +510,13 @@ text_sensor:
             const char *event = nullptr;
 
             if (!id(g_${charging_basic_id_prefix}_energy_ref_valid)) {
+              // First frame after a boot. The increment since the stored reference was charged
+              // while the ESP was down: count it when it is not a drop and stays under the cap.
               event = "first";
+              if (ref_wh != 4294967295UL && energy_wh >= ref_wh && energy_wh - ref_wh <= ${energy_total_max_step}) {
+                id(g_${charging_basic_id_prefix}_energy_total) += energy_wh - ref_wh;
+                event = "resume";
+              }
             } else if (energy_wh < ref_wh) {
               event = "drop";
             } else {
