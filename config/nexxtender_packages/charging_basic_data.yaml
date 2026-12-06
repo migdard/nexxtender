@@ -7,12 +7,34 @@ substitutions:
   http_post_enabled: "false"
   http_x_api_key: '""'
   mqtt_publish_enabled: "false"
+  # Energy Total: an increment between two frames is only counted when it is plausible
+  energy_total_max_power: "22000" # W, highest power the charger can deliver
+  energy_total_margin: "50" # Wh, tolerance added to the power-based bound
+  energy_total_max_step: "100000" # Wh, absolute cap on a single increment (long gap without frames)
 
 globals:
   - id: g_${charging_basic_id_prefix}_seconds
     type: uint16_t
   - id: g_${charging_basic_id_prefix}_energy
     type: uint32_t
+  # Cumulative energy in Wh, kept across reboots
+  - id: g_${charging_basic_id_prefix}_energy_total
+    type: uint32_t
+    restore_value: yes
+    initial_value: "0"
+  # Raw energy of the previous frame, the reference for the next increment
+  - id: g_${charging_basic_id_prefix}_energy_ref
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: g_${charging_basic_id_prefix}_energy_ref_valid
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: g_${charging_basic_id_prefix}_energy_ref_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
   - id: g_${charging_basic_id_prefix}_phase_count
     type: int
   - id: g_${charging_basic_id_prefix}_discriminator
@@ -95,6 +117,21 @@ sensor:
     update_interval: ${charging_basic_update_interval}
     lambda: |-
       return id(g_${charging_basic_id_prefix}_energy);
+  # Monotonic counter for the Home Assistant Energy dashboard: the sum of the plausible
+  # increments of the session energy, whatever base the charger reports it on.
+  - platform: template
+    name: "${prefix_sensor}Energy Total"
+    id: ${charging_basic_id_prefix}_energy_total
+    icon: mdi:counter
+    device_class: energy
+    unit_of_measurement: kWh
+    state_class: total_increasing
+    accuracy_decimals: 3
+    filters:
+      - lambda: return x / 1000;
+    update_interval: ${charging_basic_update_interval}
+    lambda: |-
+      return id(g_${charging_basic_id_prefix}_energy_total);
   - platform: template
     name: "${prefix_sensor}Charging Phase Count"
     id: ${charging_basic_id_prefix}_phase_count
@@ -320,6 +357,13 @@ text_sensor:
     update_interval: ${charging_basic_update_interval}
     lambda: |-
       return id(g_${charging_basic_id_prefix}_status);
+  # Last notable energy frame: first frame, drop, rejected jump or state change, with the raw bytes
+  - platform: template
+    name: "${prefix_text_sensor}Energy Diagnostic"
+    id: ${charging_basic_id_prefix}_energy_diagnostic
+    icon: mdi:bug-outline
+    entity_category: diagnostic
+    update_interval: never
   - platform: ble_client
     id: ${device_name}_charging_basic_data
     internal: true
@@ -401,6 +445,61 @@ text_sensor:
 
           value = getInt(x, 8);
           id(g_${charging_basic_id_prefix}_energy) = value;
+
+          // Energy Total: add the increment since the previous frame when it is plausible.
+          // A drop (new session) or an implausible jump (the charger sometimes reports its
+          // lifetime counter in this field) adds nothing: the frame only becomes the new reference.
+          if (x.size() >= 12) {
+            static int last_discriminator = -1;
+            static int last_status = -1;
+            static int trace_frames = 0;
+            const int discriminator = getByte(x, 2);
+            const int status = getByte(x, 3);
+            const uint32_t energy_wh = getInt(x, 8);
+            const uint32_t ref_wh = id(g_${charging_basic_id_prefix}_energy_ref);
+            const uint32_t elapsed_ms = now - id(g_${charging_basic_id_prefix}_energy_ref_ms);
+            const char *event = nullptr;
+
+            if (!id(g_${charging_basic_id_prefix}_energy_ref_valid)) {
+              event = "first";
+            } else if (energy_wh < ref_wh) {
+              event = "drop";
+            } else {
+              const uint32_t delta_wh = energy_wh - ref_wh;
+              float max_wh = ${energy_total_max_power} * (elapsed_ms / 3600000.0f) + ${energy_total_margin};
+              if (max_wh > ${energy_total_max_step}) {
+                max_wh = ${energy_total_max_step};
+              }
+              if (delta_wh <= max_wh) {
+                id(g_${charging_basic_id_prefix}_energy_total) += delta_wh;
+              } else {
+                event = "jump";
+              }
+            }
+            if (event == nullptr && (discriminator != last_discriminator || status != last_status)) {
+              event = "state";
+            }
+            if (event != nullptr) {
+              trace_frames = 3;
+            } else if (trace_frames > 0) {
+              trace_frames--;
+              event = "trace";
+            }
+            if (event != nullptr) {
+              char text[200];
+              snprintf(text, sizeof(text), "%s ref=%lu energy=%lu dt=%lums disc=%d status=0x%02X total=%lu frame=%s",
+                       event, (unsigned long) ref_wh, (unsigned long) energy_wh, (unsigned long) elapsed_ms,
+                       discriminator, status, (unsigned long) id(g_${charging_basic_id_prefix}_energy_total),
+                       format_hex_pretty((const uint8_t *) x.data(), x.size()).c_str());
+              ESP_LOGI("energy_total", "%s", text);
+              id(${charging_basic_id_prefix}_energy_diagnostic).publish_state(text);
+            }
+            id(g_${charging_basic_id_prefix}_energy_ref) = energy_wh;
+            id(g_${charging_basic_id_prefix}_energy_ref_ms) = now;
+            id(g_${charging_basic_id_prefix}_energy_ref_valid) = true;
+            last_discriminator = discriminator;
+            last_status = status;
+          }
 
           value = getByte(x, 13);
           id(g_${charging_basic_id_prefix}_phase_count) = value;
